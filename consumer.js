@@ -1,7 +1,6 @@
-const { KafkaJS } = require('@confluentinc/kafka-javascript');
-const pgp = require('pg-promise')(); // Removed axios completely
+const { Kafka } = require('kafkajs');
+const pgp = require('pg-promise')();
 
-// 1. Database Connection
 const db = pgp({
     host: '127.0.0.1',
     port: 5432,
@@ -10,141 +9,126 @@ const db = pgp({
     password: 'your_password'
 });
 
-// 2. Initialize the Confluent Client
-const kafka = new KafkaJS.Kafka({
-    kafkaJS: {
-        brokers: ['127.0.0.1:9092'], // Changed from 'localhost:9092'
-        clientId: 'real-estate-consumer'
-    }
+// Creates the Kafka client — knows how to reach the broker but doesn't connect yet.
+const kafka = new Kafka({
+    brokers: ['127.0.0.1:9092'],
+    clientId: 'real-estate-consumer'
 });
 
+// All consumers sharing the same groupId form a group. Kafka divides partitions
+// among them so each message is processed by only one consumer in the group.
+// e.g. 4 partitions + 4 pods with this groupId = each pod owns 1 partition.
 const consumer = kafka.consumer({
-    // 📍 Corrected root-level parameters for @confluentinc/kafka-javascript
-    kafkaJS: {
-        groupId: 'real-estate-listings-group',
-        fromBeginning: true
-    }
+    groupId: 'real-estate-listings-group',
+    maxBytesPerPartition: 524288, // 512KB per partition per fetch
+    minBytes: 1,
+    maxWaitTimeInMs: 1000,
 });
 
-
-// 3. Compiled ColumnSets matched precisely to your init.sql structure
+// pg-promise precompiles the INSERT structure for each table at startup.
+// This lets it build efficient multi-row INSERT queries without re-parsing
+// the column list on every batch.
 const listingsCS = new pgp.helpers.ColumnSet(
     ['listing_master_id', 'event_type', 'school_rating', 'neighborhood_safety', 'event_timestamp'],
     { table: 'listings' }
 );
 
-const metaCS = new pgp.helpers.ColumnSet(
-    ['kafka_offset', 'kafka_partition', 'kafka_topic'],
-    { table: 'kafka_offsets_processed' }
+const outboxCS = new pgp.helpers.ColumnSet(
+    ['event_type', 'entity_id', 'payload'],
+    { table: 'outbox_events' }
 );
 
-// Step 1: Simulated HTTP Request (No actual network calls)
-async function fetchNeighborhoodDataFake(listingMasterId) {
-    // Simulate a 100ms API response latency using a Promise
-    await new Promise(resolve => setTimeout(resolve, 100));
+const dlqCS = new pgp.helpers.ColumnSet(
+    ['topic', 'kafka_partition', 'kafka_offset', 'payload', 'error'],
+    { table: 'dead_letter_queue' }
+);
 
-    // Return completely fake, local mock metrics
-    return {
-        schoolRating: Math.floor(Math.random() * 4) + 6,
-        safetyIndex: 'High'
-    };
-}
-
-// Step 2: ETL Transformation
-function transformListing(rawPayload, neighborhood) {
+//example etl function
+function transformListing(rawPayload) {
     return {
         listing_master_id: rawPayload.listingMasterId,
         event_type: rawPayload.eventType || 'NEW',
-        school_rating: neighborhood.schoolRating,
-        neighborhood_safety: neighborhood.safetyIndex,
+        school_rating: rawPayload.schoolRating ?? null,
+        neighborhood_safety: rawPayload.neighborhoodSafety ?? null,
         event_timestamp: new Date(rawPayload.eventTS || Date.now())
     };
 }
 
-function transformMeta(message, topic, partition) {
-    return {
-        kafka_offset: parseInt(message.offset, 10),
-        kafka_partition: partition,
-        kafka_topic: topic
-    };
-}
-
 async function main() {
-    console.log('Connecting to local Kafka broker...');
     await consumer.connect();
 
-    console.log('Subscribing to "test-topic"...');
-    await consumer.subscribe({ topic: 'test-topic' });
+    // fromBeginning: true means start from offset 0 if this group has no committed
+    // offset yet. If offsets are already committed, it picks up from where it left off.
+    await consumer.subscribe({ topic: 'test-topic', fromBeginning: true });
 
-    console.log('🚀 Offline Consumer is live and listening for batches...');
+    console.log('Consumer is live...');
 
     await consumer.run({
-        eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary }) => {
-            console.log(`\n📦 Received a batch of ${batch.messages.length} listings from Kafka.`);
+        // eachBatch is called once per batch of messages pulled from Kafka.
+        // Using eachBatch instead of eachMessage gives us control over offset
+        // commits and lets us do a single bulk DB write per batch.
+        eachBatch: async ({ batch, resolveOffset, heartbeat }) => {
+            console.log(`Received batch of ${batch.messages.length} messages`);
 
-            const cleanListingsBatch = [];
-            const metaBatch = [];
-            const HTTP_CHUNK_SIZE = 10;
+            // Three buckets — good messages go to listings + outbox, bad ones go to DLQ.
+            const goodListings = [];
+            const outboxEvents = [];
+            const deadLetters = [];
 
-            // Loop through the messages in concurrent chunks of 10
-            for (let i = 0; i < batch.messages.length; i += HTTP_CHUNK_SIZE) {
-                const currentChunk = batch.messages.slice(i, i + HTTP_CHUNK_SIZE);
+            for (const message of batch.messages) {
+                try {
+                    const rawPayload = JSON.parse(message.value.toString('utf8'));
+                    const listing = transformListing(rawPayload);
+                    goodListings.push(listing);
 
-                const chunkPromises = currentChunk.map(async (message) => {
-                    try {
-                        const rawPayload = JSON.parse(message.value.toString('utf8'));
-
-                        // Call our simulated fake HTTP function
-                        const neighborhood = await fetchNeighborhoodDataFake(rawPayload.listingMasterId);
-
-                        const listing = transformListing(rawPayload, neighborhood);
-                        const meta = transformMeta(message, batch.topic, batch.partition);
-
-                        return { listing, meta, offset: message.offset };
-                    } catch (err) {
-                        console.error(`❌ Skipped bad record at offset ${message.offset}:`, err.message);
-                        return null;
-                    }
-                });
-
-                const chunkResults = (await Promise.all(chunkPromises)).filter(Boolean);
-
-                for (const res of chunkResults) {
-                    cleanListingsBatch.push(res.listing);
-                    metaBatch.push(res.meta);
-                    resolveOffset(res.offset);
+                    // Every successfully processed listing also gets an outbox event.
+                    // The poller picks these up and forwards them to OpenSearch.
+                    outboxEvents.push({
+                        event_type: listing.event_type,
+                        entity_id: listing.listing_master_id,
+                        payload: JSON.stringify(rawPayload)
+                    });
+                } catch (err) {
+                    // Bad messages (malformed JSON, missing fields) go to the DLQ
+                    // instead of throwing — the loop keeps going and the batch isn't blocked.
+                    console.error(`Bad record at offset ${message.offset}: ${err.message}`);
+                    deadLetters.push({
+                        topic: batch.topic,
+                        kafka_partition: batch.partition,
+                        kafka_offset: parseInt(message.offset, 10),
+                        payload: message.value.toString('utf8'),
+                        error: err.message
+                    });
                 }
 
+                // Tell KafkaJS this message is handled. It tracks the highest resolved
+                // offset and commits it at the end of the batch.
+                resolveOffset(message.offset);
+
+                // Tell Kafka the consumer is still alive. Without this, Kafka may assume
+                // the consumer crashed during a long batch and trigger a rebalance.
                 await heartbeat();
             }
 
-            // Perform single transaction batch insert to Postgres
-            if (cleanListingsBatch.length > 0) {
-                try {
-                    await db.tx(async t => {
-                        const listingsQuery = pgp.helpers.insert(cleanListingsBatch, listingsCS);
-                        console.log('\n--- 🚀 GENERATED POSTGRES MULTI-ROW INSERT QUERY ---');
-                        console.log(listingsQuery);
-                        console.log('---------------------------------------------------\n');
-
-                        await t.none(listingsQuery);
-
-                        const metaQuery = pgp.helpers.insert(metaBatch, metaCS);
-                        await t.none(metaQuery);
-                    });
-                    console.log(`💾 Saved all ${cleanListingsBatch.length} items to Postgres in one database query.`);
-                } catch (dbErr) {
-                    console.error('💥 DB Transaction failed, rolling back whole batch:', dbErr.message);
-                    throw dbErr;
+            // Single transaction at the end of the batch — all listings and their outbox
+            // events land together or not at all. If this throws, the offset won't be
+            // committed and Kafka will redeliver the batch.
+            await db.tx(async t => {
+                if (goodListings.length > 0) {
+                    await t.none(pgp.helpers.insert(goodListings, listingsCS));
+                    await t.none(pgp.helpers.insert(outboxEvents, outboxCS));
                 }
-            }
+                if (deadLetters.length > 0) {
+                    await t.none(pgp.helpers.insert(deadLetters, dlqCS));
+                }
+            });
 
-            await commitOffsetsIfNecessary();
+            console.log(`Saved ${goodListings.length} listings, ${deadLetters.length} to DLQ`);
         }
     });
 }
 
-main().catch((err) => {
+main().catch(err => {
     console.error('Fatal consumer error:', err);
     process.exit(1);
 });
